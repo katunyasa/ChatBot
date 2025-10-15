@@ -54,12 +54,146 @@ $(function () {
   const resultsList = $('#socialResults');
   const emptyResults = $('#emptyResults');
   const timeline = $('#timeline');
+  const summaryCard = $('#aiSummary');
+  const summaryStatus = $('#aiSummaryStatus');
+  const summaryBody = $('#aiSummaryBody');
+
+  const apiEndpoint = window.APP_CONFIG?.analysisApi || '/api/insights';
   const previewImage = $('#photoPreview');
   const previewPlaceholder = $('#previewPlaceholder');
 
   let selectedFile = null;
 
   updateStatus('Prêt pour une nouvelle recherche', 'neutral');
+  setSummaryState({
+    variant: 'idle',
+    statusText: 'En attente du serveur',
+    bodyText:
+      "Connectez le serveur d'analyse pour obtenir une recommandation générée par IA à partir des correspondances détectées.",
+  });
+
+  function setSummaryState({ variant = 'idle', statusText, bodyText }) {
+    if (!summaryCard.length) {
+      return;
+    }
+
+    summaryCard.removeClass(
+      'ai-summary--idle ai-summary--loading ai-summary--ready ai-summary--error'
+    );
+    summaryCard.addClass(`ai-summary--${variant}`);
+
+    if (statusText) {
+      summaryStatus.text(statusText);
+    }
+
+    if (bodyText) {
+      summaryBody.text(bodyText);
+    }
+  }
+
+  function buildLocalSummary({ matches, query, notes }) {
+    const headline = matches
+      .map((profile) => `${profile.name} (${profile.occupation || 'profil'})`)
+      .join(', ');
+
+    const locationHints = matches
+      .map((profile) => profile.location)
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(' · ');
+
+    let summary = `Correspondances potentielles : ${headline}.`;
+    if (locationHints) {
+      summary += ` Zones d'activité à vérifier : ${locationHints}.`;
+    }
+    if (query) {
+      summary += ` Requête : « ${query} ». `;
+    }
+    if (notes) {
+      summary += `Notes terrain : ${notes}`;
+    }
+
+    return summary.trim();
+  }
+
+  async function requestAiSummary({ matches, query, notes }) {
+    if (!summaryCard.length || matches.length === 0) {
+      return;
+    }
+
+    setSummaryState({
+      variant: 'loading',
+      statusText: 'Analyse en cours…',
+      bodyText: 'Connexion au moteur IA et génération d’une synthèse opérationnelle.',
+    });
+
+    try {
+      const response = await fetch(apiEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          query,
+          notes,
+          matches: matches.map((match) => ({
+            name: match.name,
+            occupation: match.occupation,
+            location: match.location,
+            tags: match.tags,
+          })),
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const data = await response.json();
+      const provider = data.provider || 'offline';
+      const summaryText = data.summary || buildLocalSummary({ matches, query, notes });
+
+      let providerLabel = 'Synthèse générée';
+      let timelineMessage = 'Synthèse produite par le serveur d’analyse.';
+
+      if (provider === 'openai') {
+        providerLabel = 'OpenAI';
+        timelineMessage = 'Résumé généré via le serveur relié à OpenAI.';
+      } else if (provider === 'offline') {
+        providerLabel = 'Résumé local';
+        timelineMessage =
+          'Résumé produit sans clé OpenAI, pensez à connecter votre serveur pour des analyses enrichies.';
+      } else if (provider === 'fallback-empty-output') {
+        timelineMessage =
+          "Réponse OpenAI vide : le serveur a fourni un résumé local pour sécuriser l'analyse.";
+      } else if (provider === 'error-fallback') {
+        providerLabel = 'Synthèse partielle';
+        timelineMessage =
+          "Erreur lors de l'appel OpenAI : le serveur a appliqué un résumé local pour continuer l'enquête.";
+      }
+
+      setSummaryState({
+        variant: 'ready',
+        statusText: providerLabel,
+        bodyText: summaryText,
+      });
+
+      pushTimeline('Synthèse IA mise à jour', timelineMessage);
+    } catch (error) {
+      const fallbackSummary = buildLocalSummary({ matches, query, notes });
+      setSummaryState({
+        variant: 'error',
+        statusText: 'Serveur indisponible',
+        bodyText:
+          `${fallbackSummary} Lancez le serveur d'analyse (npm run dev) et définissez OPENAI_API_KEY pour obtenir des synthèses enrichies.`,
+      });
+
+      pushTimeline(
+        'Synthèse IA indisponible',
+        "Impossible de contacter le serveur d'analyse. Résumé local proposé."
+      );
+    }
+  }
 
   function formatTimestamp(date = new Date()) {
     return date.toLocaleString('fr-FR', {
@@ -157,13 +291,18 @@ $(function () {
     reader.readAsDataURL(file);
   });
 
-  $('#startSearch').on('click', function () {
+  $('#startSearch').on('click', async function () {
     const manualInput = $('#personName').val().trim().toLowerCase();
     const notes = $('#caseNotes').val().trim();
 
     if (!selectedFile && !manualInput) {
       updateStatus('Ajoutez une photo ou un indice pour commencer.', 'warning');
       pushTimeline('Recherche bloquée', 'Impossible de démarrer sans donnée visuelle ou textuelle.');
+      setSummaryState({
+        variant: 'idle',
+        statusText: 'En attente',
+        bodyText: 'Ajoutez une photo ou un indice pour générer une synthèse IA.',
+      });
       return;
     }
 
@@ -193,6 +332,11 @@ $(function () {
         );
       updateStatus('Aucun profil trouvé. Essayez avec davantage de détails.', 'warning');
       pushTimeline('Alerte', 'L’algorithme n’a détecté aucune correspondance dans la base de démo.');
+      setSummaryState({
+        variant: 'idle',
+        statusText: 'Aucune donnée',
+        bodyText: "Relancez une recherche avec plus d'informations pour obtenir une synthèse IA.",
+      });
       return;
     }
 
@@ -201,5 +345,7 @@ $(function () {
     renderResults(matches);
     updateStatus(`${matches.length} profil(s) similaire(s) détecté(s)`, 'positive');
     pushTimeline('Résultats prêts', `${matches.length} correspondance(s) potentielle(s) listée(s).`);
+
+    await requestAiSummary({ matches, query: manualInput, notes });
   });
 });
